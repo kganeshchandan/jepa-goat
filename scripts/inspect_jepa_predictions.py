@@ -13,7 +13,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from jepa_goat_ml.data import JepaEpisodeDataset, latest_collection
-from jepa_goat_ml.models import ActionConditionedJEPA
+from jepa_goat_ml.models import build_model_from_checkpoint
 from jepa_goat_ml.utils import load_checkpoint, resolve_device
 
 
@@ -36,13 +36,26 @@ def main() -> int:
     horizon = int(train_args.get("horizon", 5))
     image_size = int(train_args.get("image_size", 128))
     context_frames = int(train_args.get("context_frames", 1))
-    latent_dim = int(train_args.get("latent_dim", 128))
+    grayscale = bool(train_args.get("grayscale", False))
+    sample_mode = str(train_args.get("sample_mode", "pair"))
+    frame_skip = int(train_args.get("frame_skip", 1))
+    predict_frame_blocks = train_args.get("predict_frame_blocks")
+    if predict_frame_blocks is not None:
+        predict_frame_blocks = int(predict_frame_blocks)
 
     dataset = JepaEpisodeDataset(
-        data_dirs, args.split, horizon, image_size, context_frames=context_frames
+        data_dirs,
+        args.split,
+        horizon,
+        image_size,
+        context_frames=context_frames,
+        grayscale=grayscale,
+        sample_mode=sample_mode,
+        frame_skip=frame_skip,
+        predict_frame_blocks=predict_frame_blocks,
     )
     loader = DataLoader(dataset, batch_size=1, shuffle=False)
-    model = ActionConditionedJEPA(horizon, latent_dim, context_frames).to(device)
+    model = build_model_from_checkpoint(ckpt).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
 
@@ -50,19 +63,45 @@ def main() -> int:
         for idx, batch in enumerate(loader):
             if idx >= args.num_samples:
                 break
-            frame_t = batch["frame_t"].to(device)
-            frame_tk = batch["frame_tk"].to(device)
-            actions = batch["actions"].to(device)
-            pred_z = model(frame_t, actions)
-            target_z = model.encode_target(frame_tk)
+            if sample_mode == "sequence":
+                actions = batch["actions"].to(device)
+                frame_seq = batch["frame_seq"].to(device)
+                pred_z_seq, target_z_seq, _ = model.forward_sequence(frame_seq, actions)
+                per_step_mse = ((pred_z_seq - target_z_seq) ** 2).mean(dim=2).squeeze(0)
+                latent_mse = float(per_step_mse.mean().cpu())
+                final_latent_mse = float(per_step_mse[-1].cpu())
+            elif sample_mode == "skipped_decoder":
+                frame_seq = batch["frame_seq"].to(device)
+                action_blocks = batch["action_blocks"].to(device)
+                target_frame = batch["target_frame"].to(device)
+                pred_z, target_z, _ = model.forward_skipped_decoder(
+                    frame_seq,
+                    action_blocks,
+                    target_frame,
+                )
+                latent_mse = float(F.mse_loss(pred_z, target_z).cpu())
+                final_latent_mse = latent_mse
+                per_step_mse = None
+            else:
+                actions = batch["actions"].to(device)
+                frame_t = batch["frame_t"].to(device)
+                frame_tk = batch["frame_tk"].to(device)
+                pred_z = model(frame_t, actions)
+                target_z = encode_future_target(model, frame_tk)
+                latent_mse = float(F.mse_loss(pred_z, target_z).cpu())
+                final_latent_mse = latent_mse
+                per_step_mse = None
             row = {
                 "idx": idx,
                 "episode_id": batch["meta"]["episode_id"][0],
                 "step": int(batch["meta"]["step"].item()),
                 "target_step": int(batch["meta"]["target_step"].item()),
-                "latent_mse": float(F.mse_loss(pred_z, target_z).cpu()),
+                "latent_mse": latent_mse,
+                "final_latent_mse": final_latent_mse,
                 "distance_to_target": float(batch["state"][0, 8]),
             }
+            if per_step_mse is not None:
+                row["per_step_mse"] = [float(value) for value in per_step_mse.cpu()]
             print(json.dumps(row))
     return 0
 
@@ -74,6 +113,12 @@ def _checkpoint_data_dirs(train_args: dict[str, object]) -> list[Path] | None:
     if isinstance(raw, list):
         return [Path(path) for path in raw]
     return [Path(str(raw))]
+
+
+def encode_future_target(model, frame_tk: torch.Tensor) -> torch.Tensor:
+    if getattr(model, "target_encoder_mode", "ema") == "online":
+        return model.encode_context(frame_tk)
+    return model.encode_target(frame_tk)
 
 
 if __name__ == "__main__":

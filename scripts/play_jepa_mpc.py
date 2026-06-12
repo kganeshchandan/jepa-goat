@@ -16,7 +16,7 @@ from jepa_goat_game.env import JepaGoatEnv
 from jepa_goat_game.render import render_scene
 from jepa_goat_game.state import Keys
 from jepa_goat_ml.data import latest_collection
-from jepa_goat_ml.models import ActionConditionedJEPA
+from jepa_goat_ml.models import build_model_from_checkpoint
 from jepa_goat_ml.mpc import (
     build_goal_bank,
     build_synthetic_goal_bank,
@@ -74,10 +74,11 @@ def main() -> int:
     horizon = int(train_args.get("horizon", 5))
     image_size = int(train_args.get("image_size", 128))
     context_frames = int(train_args.get("context_frames", 1))
+    grayscale = bool(train_args.get("grayscale", False))
     latent_dim = int(train_args.get("latent_dim", 128))
     goal_dirs = args.goal_data_dir or checkpoint_data_dirs(train_args) or [latest_collection(Path("data"))]
 
-    model = ActionConditionedJEPA(horizon, latent_dim, context_frames).to(device)
+    model = build_model_from_checkpoint(ckpt).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
 
@@ -101,7 +102,7 @@ def main() -> int:
         print(f"device: {device}")
         print(
             f"horizon={horizon} image_size={image_size} "
-            f"context_frames={context_frames} latent_dim={latent_dim}"
+            f"context_frames={context_frames} grayscale={grayscale} latent_dim={latent_dim}"
         )
         print(f"action candidates: {len(action_names)}")
         print(f"goal mode: {args.goal_mode}")
@@ -115,6 +116,7 @@ def main() -> int:
                 device,
                 max_goals=None,
                 context_frames=context_frames,
+                grayscale=grayscale,
             )
             print(f"demo goals loaded: {len(demo_goal_bank)}")
         else:
@@ -131,6 +133,7 @@ def main() -> int:
             device,
             args,
             demo_goal_bank,
+            grayscale,
         )
         print(f"active goals: {len(top_goals)}")
         last_action = "none"
@@ -154,6 +157,7 @@ def main() -> int:
                 device,
                 args,
                 demo_goal_bank,
+                grayscale,
             )
             selected_goal_idx = 0
             last_action = "none"
@@ -181,7 +185,7 @@ def main() -> int:
                         last_status = f"goal {selected_goal_idx + 1}/{len(top_goals)}"
 
             render_scene(scene_surface, env.state, cfg, font=None, show_hud=False)
-            frame_history.append(surface_to_tensor(scene_surface, image_size))
+            frame_history.append(surface_to_tensor(scene_surface, image_size, grayscale))
             frame_history = frame_history[-context_frames:]
             if playing and not env.state.success and env.state.step_index < cfg.max_steps:
                 frame = frame_history_stack(frame_history, context_frames).unsqueeze(0)
@@ -291,6 +295,7 @@ def make_goals(
     device: torch.device,
     args: argparse.Namespace,
     demo_goal_bank,
+    grayscale: bool,
 ):
     if args.goal_mode == "demo":
         return select_goal_ranking(demo_goal_bank, env.state, args.goal_top_k)
@@ -303,6 +308,7 @@ def make_goals(
         pos_perturb=args.goal_perturb_pos,
         angle_perturb=args.goal_perturb_angle,
         context_frames=int(getattr(model, "context_frames", 1)),
+        grayscale=grayscale,
     )
     return goals[: max(1, min(args.goal_top_k, len(goals)))]
 

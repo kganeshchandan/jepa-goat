@@ -73,6 +73,7 @@ def build_goal_bank(
     device: torch.device,
     max_goals: int | None = None,
     context_frames: int = 1,
+    grayscale: bool = False,
 ) -> list[GoalEntry]:
     goals: list[GoalEntry] = []
     for episode_dir in _episode_dirs(data_dirs):
@@ -95,9 +96,9 @@ def build_goal_bank(
         if not frame_path.exists():
             continue
         frame = load_episode_frame_stack(
-            episode_dir, steps, final_idx, image_size, context_frames
+            episode_dir, steps, final_idx, image_size, context_frames, grayscale
         ).unsqueeze(0).to(device)
-        z = model.encode_target(frame).squeeze(0).detach().cpu()
+        z = encode_goal_frame(model, frame).squeeze(0).detach().cpu()
         goals.append(
             GoalEntry(
                 episode_id=str(final["episode_id"]),
@@ -127,6 +128,7 @@ def build_synthetic_goal_bank(
     pos_perturb: float = 8.0,
     angle_perturb: float = 0.12,
     context_frames: int = 1,
+    grayscale: bool = False,
 ) -> list[GoalEntry]:
     goals: list[GoalEntry] = []
     surface = pygame.Surface((cfg.width, cfg.height))
@@ -147,9 +149,9 @@ def build_synthetic_goal_bank(
             goal_state = _synthetic_goal_state(state, cfg, dx, dy, dtheta)
             render_scene(surface, goal_state, cfg, font=None, show_hud=False)
             frame = repeat_frame_stack(
-                surface_to_tensor(surface, image_size), context_frames
+                surface_to_tensor(surface, image_size, grayscale), context_frames
             ).unsqueeze(0).to(device)
-            z = model.encode_target(frame).squeeze(0).detach().cpu()
+            z = encode_goal_frame(model, frame).squeeze(0).detach().cpu()
             label = f"synthetic_dx{dx:+.1f}_dy{dy:+.1f}_da{dtheta:+.2f}"
             goals.append(
                 GoalEntry(
@@ -179,6 +181,12 @@ def select_goal_ranking(
     return ranked[: max(1, min(top_k, len(ranked)))]
 
 
+def encode_goal_frame(model: ActionConditionedJEPA, frame: torch.Tensor) -> torch.Tensor:
+    if getattr(model, "target_encoder_mode", "ema") == "online":
+        return model.encode_context(frame)
+    return model.encode_target(frame)
+
+
 def make_action_candidates(
     horizon: int,
     max_candidates: int | None = None,
@@ -198,7 +206,7 @@ def make_action_candidates(
             for second_name, second in zip(ACTION_NAMES[1:], primitives[1:]):
                 if first_name == second_name:
                     continue
-                sequence = torch.empty(horizon, 2, dtype=torch.float32)
+                sequence = torch.empty(horizon, 4, dtype=torch.float32)
                 sequence[:half] = first
                 sequence[half:] = second
                 sequences.append(sequence)
@@ -228,8 +236,7 @@ def choose_action(
 
     context_z = model.encode_context(frame)
     context_z = context_z.expand(actions.shape[0], -1)
-    action_z = model.action_encoder(actions)
-    pred_z = F.normalize(context_z + model.predictor(context_z, action_z), dim=1)
+    pred_z = model.predict_from_latents(context_z, actions)
     latent_scores = F.mse_loss(pred_z, goal_z.expand_as(pred_z), reduction="none").mean(dim=1)
     guide_scores = torch.zeros_like(latent_scores)
     if state is not None and cfg is not None and state_guide_weight > 0.0:
@@ -254,19 +261,25 @@ def choose_action(
     )
 
 
-def surface_to_tensor(surface: pygame.Surface, image_size: int) -> torch.Tensor:
+def surface_to_tensor(
+    surface: pygame.Surface,
+    image_size: int,
+    grayscale: bool = False,
+) -> torch.Tensor:
     width, height = surface.get_size()
     image = Image.frombytes("RGB", (width, height), pygame.image.tostring(surface, "RGB"))
+    if grayscale:
+        image = image.convert("L")
     if image_size:
         image = image.resize((image_size, image_size), Image.Resampling.BILINEAR)
-    return _pil_to_tensor(image)
+    return _pil_to_tensor(image, grayscale)
 
 
-def load_image_tensor(path: Path, image_size: int) -> torch.Tensor:
-    image = Image.open(path).convert("RGB")
+def load_image_tensor(path: Path, image_size: int, grayscale: bool = False) -> torch.Tensor:
+    image = Image.open(path).convert("L" if grayscale else "RGB")
     if image_size:
         image = image.resize((image_size, image_size), Image.Resampling.BILINEAR)
-    return _pil_to_tensor(image)
+    return _pil_to_tensor(image, grayscale)
 
 
 def repeat_frame_stack(frame: torch.Tensor, context_frames: int) -> torch.Tensor:
@@ -289,21 +302,25 @@ def load_episode_frame_stack(
     end_idx: int,
     image_size: int,
     context_frames: int,
+    grayscale: bool = False,
 ) -> torch.Tensor:
     start_idx = max(0, end_idx - context_frames + 1)
     indices = list(range(start_idx, end_idx + 1))
     while len(indices) < max(1, context_frames):
         indices.insert(0, indices[0])
-    frames = [load_image_tensor(episode_dir / steps[idx]["frame_path"], image_size) for idx in indices]
+    frames = [
+        load_image_tensor(episode_dir / steps[idx]["frame_path"], image_size, grayscale)
+        for idx in indices
+    ]
     return torch.cat(frames, dim=0)
 
 
 def keys_from_action_tensor(action: torch.Tensor) -> Keys:
     return Keys(
-        up=bool(action[1] < -0.5),
+        up=bool(action[0] > 0.5),
         down=bool(action[1] > 0.5),
-        left=bool(action[0] < -0.5),
-        right=bool(action[0] > 0.5),
+        left=bool(action[2] > 0.5),
+        right=bool(action[3] > 0.5),
     )
 
 
@@ -372,19 +389,20 @@ def _synthetic_goal_state(
 
 def _primitive_action(name: str) -> torch.Tensor:
     values = {
-        "noop": (0.0, 0.0),
-        "up": (0.0, -1.0),
-        "down": (0.0, 1.0),
-        "left": (-1.0, 0.0),
-        "right": (1.0, 0.0),
-        "up_left": (-0.70710678, -0.70710678),
-        "up_right": (0.70710678, -0.70710678),
-        "down_left": (-0.70710678, 0.70710678),
-        "down_right": (0.70710678, 0.70710678),
+        "noop": (0.0, 0.0, 0.0, 0.0),
+        "up": (1.0, 0.0, 0.0, 0.0),
+        "down": (0.0, 1.0, 0.0, 0.0),
+        "left": (0.0, 0.0, 1.0, 0.0),
+        "right": (0.0, 0.0, 0.0, 1.0),
+        "up_left": (1.0, 0.0, 1.0, 0.0),
+        "up_right": (1.0, 0.0, 0.0, 1.0),
+        "down_left": (0.0, 1.0, 1.0, 0.0),
+        "down_right": (0.0, 1.0, 0.0, 1.0),
     }[name]
     return torch.tensor(values, dtype=torch.float32)
 
 
-def _pil_to_tensor(image: Image.Image) -> torch.Tensor:
+def _pil_to_tensor(image: Image.Image, grayscale: bool = False) -> torch.Tensor:
     data = torch.frombuffer(bytearray(image.tobytes()), dtype=torch.uint8)
-    return data.view(image.height, image.width, 3).permute(2, 0, 1).float() / 255.0
+    channels = 1 if grayscale else 3
+    return data.view(image.height, image.width, channels).permute(2, 0, 1).float() / 255.0

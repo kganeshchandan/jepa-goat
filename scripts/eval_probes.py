@@ -14,7 +14,7 @@ from torch import nn
 from torch.utils.data import DataLoader
 
 from jepa_goat_ml.data import JepaEpisodeDataset, latest_collection
-from jepa_goat_ml.models import ActionConditionedJEPA
+from jepa_goat_ml.models import ActionConditionedJEPA, build_model_from_checkpoint
 from jepa_goat_ml.utils import append_jsonl, load_checkpoint, resolve_device, set_seed, write_json
 
 
@@ -70,6 +70,7 @@ def main() -> int:
     image_size = int(train_args.get("image_size", 128))
     context_frames = int(train_args.get("context_frames", 1))
     latent_dim = int(train_args.get("latent_dim", 128))
+    grayscale = bool(train_args.get("grayscale", False))
 
     train_ds = JepaEpisodeDataset(
         data_dirs,
@@ -77,6 +78,7 @@ def main() -> int:
         horizon,
         image_size,
         context_frames=context_frames,
+        grayscale=grayscale,
         preload_frames=args.preload_frames,
         seed=args.seed,
     )
@@ -86,6 +88,7 @@ def main() -> int:
         horizon,
         image_size,
         context_frames=context_frames,
+        grayscale=grayscale,
         preload_frames=args.preload_frames,
         seed=args.seed,
     )
@@ -96,7 +99,7 @@ def main() -> int:
     if epoch_metrics_path.exists() and not args.resume_metrics:
         epoch_metrics_path.unlink()
 
-    model = ActionConditionedJEPA(horizon, latent_dim, context_frames).to(device)
+    model = build_model_from_checkpoint(ckpt).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
     for param in model.parameters():
@@ -125,6 +128,7 @@ def main() -> int:
             "horizon": horizon,
             "image_size": image_size,
             "context_frames": context_frames,
+            "grayscale": grayscale,
             "latent_dim": latent_dim,
             "train_samples": len(train_ds),
             "val_samples": len(val_ds),

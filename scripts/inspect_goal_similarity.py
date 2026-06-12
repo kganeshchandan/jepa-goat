@@ -15,7 +15,7 @@ import torch.nn.functional as F
 from PIL import Image, ImageDraw, ImageFont
 
 from jepa_goat_ml.data import latest_collection
-from jepa_goat_ml.models import ActionConditionedJEPA
+from jepa_goat_ml.models import ActionConditionedJEPA, build_model_from_checkpoint
 from jepa_goat_ml.utils import append_jsonl, load_checkpoint, resolve_device, write_json
 
 
@@ -45,9 +45,10 @@ def main() -> int:
     context_frames = int(train_args.get("context_frames", 1))
     horizon = int(train_args.get("horizon", 5))
     latent_dim = int(train_args.get("latent_dim", 128))
+    grayscale = bool(train_args.get("grayscale", False))
     episode_dir = resolve_episode_dir(args)
 
-    model = ActionConditionedJEPA(horizon, latent_dim, context_frames).to(device)
+    model = build_model_from_checkpoint(ckpt).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
 
@@ -56,7 +57,7 @@ def main() -> int:
     sampled_indices = sample_indices(steps, args.stride, context_frames)
     final_row = steps[-1]
     final_frame = load_frame_stack(
-        episode_dir, steps, len(steps) - 1, image_size, context_frames
+        episode_dir, steps, len(steps) - 1, image_size, context_frames, grayscale
     ).unsqueeze(0).to(device)
 
     with torch.no_grad():
@@ -65,7 +66,7 @@ def main() -> int:
         for idx in sampled_indices:
             row = steps[idx]
             frame = load_frame_stack(
-                episode_dir, steps, idx, image_size, context_frames
+                episode_dir, steps, idx, image_size, context_frames, grayscale
             ).unsqueeze(0).to(device)
             z = encode_frame(model, frame, args.encoder)
             cosine = float(F.cosine_similarity(z, goal_z).detach().cpu())
@@ -82,7 +83,9 @@ def main() -> int:
                 }
             )
 
-    summary = summarize(rows, metadata, episode_dir, args, image_size, context_frames, latent_dim)
+    summary = summarize(
+        rows, metadata, episode_dir, args, image_size, context_frames, latent_dim, grayscale
+    )
     print_summary(summary)
     print_rows(rows, args.print_every)
 
@@ -143,12 +146,13 @@ def sample_indices(steps: list[dict[str, Any]], stride: int, context_frames: int
     return indices
 
 
-def load_frame(path: Path, image_size: int) -> torch.Tensor:
-    image = Image.open(path).convert("RGB")
+def load_frame(path: Path, image_size: int, grayscale: bool) -> torch.Tensor:
+    image = Image.open(path).convert("L" if grayscale else "RGB")
     if image_size:
         image = image.resize((image_size, image_size), Image.Resampling.BILINEAR)
     data = torch.frombuffer(bytearray(image.tobytes()), dtype=torch.uint8)
-    return data.view(image.height, image.width, 3).permute(2, 0, 1).float() / 255.0
+    channels = 1 if grayscale else 3
+    return data.view(image.height, image.width, channels).permute(2, 0, 1).float() / 255.0
 
 
 def load_frame_stack(
@@ -157,12 +161,16 @@ def load_frame_stack(
     end_idx: int,
     image_size: int,
     context_frames: int,
+    grayscale: bool,
 ) -> torch.Tensor:
     start_idx = max(0, end_idx - context_frames + 1)
     indices = list(range(start_idx, end_idx + 1))
     while len(indices) < context_frames:
         indices.insert(0, indices[0])
-    frames = [load_frame(episode_dir / steps[idx]["frame_path"], image_size) for idx in indices]
+    frames = [
+        load_frame(episode_dir / steps[idx]["frame_path"], image_size, grayscale)
+        for idx in indices
+    ]
     return torch.cat(frames, dim=0)
 
 
@@ -172,6 +180,8 @@ def encode_frame(
     encoder: str,
 ) -> torch.Tensor:
     if encoder == "target":
+        if getattr(model, "target_encoder_mode", "ema") == "online":
+            return model.encode_context(frame)
         return model.encode_target(frame)
     return model.encode_context(frame)
 
@@ -184,6 +194,7 @@ def summarize(
     image_size: int,
     context_frames: int,
     latent_dim: int,
+    grayscale: bool,
 ) -> dict[str, Any]:
     cosines = [row["cosine_to_goal"] for row in rows]
     fractions = [row["step_fraction"] for row in rows]
@@ -197,6 +208,7 @@ def summarize(
         "encoder": args.encoder,
         "image_size": image_size,
         "context_frames": context_frames,
+        "grayscale": grayscale,
         "latent_dim": latent_dim,
         "stride": max(1, args.stride),
         "num_points": len(rows),

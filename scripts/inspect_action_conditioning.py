@@ -16,7 +16,7 @@ import torch.nn.functional as F
 from PIL import Image
 
 from jepa_goat_ml.data import latest_collection
-from jepa_goat_ml.models import ActionConditionedJEPA
+from jepa_goat_ml.models import ActionConditionedJEPA, build_model_from_checkpoint
 from jepa_goat_ml.mpc import make_action_candidates
 from jepa_goat_ml.utils import append_jsonl, load_checkpoint, resolve_device, set_seed, write_json
 
@@ -48,9 +48,13 @@ def main() -> int:
     context_frames = int(train_args.get("context_frames", 1))
     horizon = int(train_args.get("horizon", 5))
     latent_dim = int(train_args.get("latent_dim", 128))
+    grayscale = bool(train_args.get("grayscale", False))
+    predictor_type = str(train_args.get("predictor_type", "action_tokens"))
+    frame_skip = int(train_args.get("frame_skip", 1))
+    predict_frame_blocks = int(train_args.get("predict_frame_blocks", max(1, horizon // max(1, frame_skip))))
     episode_dir = resolve_episode_dir(args)
 
-    model = ActionConditionedJEPA(horizon, latent_dim, context_frames).to(device)
+    model = build_model_from_checkpoint(ckpt).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
 
@@ -72,6 +76,10 @@ def main() -> int:
                 horizon,
                 image_size,
                 context_frames,
+                grayscale,
+                predictor_type,
+                frame_skip,
+                predict_frame_blocks,
                 device,
                 rng,
             )
@@ -101,15 +109,46 @@ def evaluate_transition(
     horizon: int,
     image_size: int,
     context_frames: int,
+    grayscale: bool,
+    predictor_type: str,
+    frame_skip: int,
+    predict_frame_blocks: int,
     device: torch.device,
     rng: random.Random,
 ) -> dict[str, Any]:
     context = steps[idx]
     target = steps[idx + horizon]
-    frame_t = load_frame_stack(episode_dir, steps, idx, image_size, context_frames).unsqueeze(0).to(device)
-    frame_tk = load_frame_stack(
-        episode_dir, steps, idx + horizon, image_size, context_frames
-    ).unsqueeze(0).to(device)
+    if predictor_type == "causal_next":
+        frame_seq = load_frame_sequence(
+            episode_dir, steps, idx, idx + horizon, image_size, grayscale
+        ).unsqueeze(0).to(device)
+        frame_t = frame_seq[:, 0]
+        frame_tk = frame_seq[:, -1]
+        target_frame = None
+    elif predictor_type in {"decoder_next", "transition_encoder", "lewm"}:
+        frame_seq = load_skipped_frame_sequence(
+            episode_dir,
+            steps,
+            idx,
+            frame_skip,
+            predict_frame_blocks,
+            image_size,
+            grayscale,
+        ).unsqueeze(0).to(device)
+        target_frame = load_frame(
+            episode_dir / target["frame_path"], image_size, grayscale
+        ).unsqueeze(0).to(device)
+        frame_t = frame_seq[:, 0]
+        frame_tk = target_frame
+    else:
+        frame_seq = None
+        target_frame = None
+        frame_t = load_frame_stack(
+            episode_dir, steps, idx, image_size, context_frames, grayscale
+        ).unsqueeze(0).to(device)
+        frame_tk = load_frame_stack(
+            episode_dir, steps, idx + horizon, image_size, context_frames, grayscale
+        ).unsqueeze(0).to(device)
     real_actions = action_sequence(steps[idx : idx + horizon]).unsqueeze(0).to(device)
     zero_actions = torch.zeros_like(real_actions)
     reversed_actions = torch.flip(real_actions, dims=[1])
@@ -117,11 +156,22 @@ def evaluate_transition(
     wrong_start = rng.randrange(0, max(1, len(steps) - horizon))
     shuffled_actions = action_sequence(steps[wrong_start : wrong_start + horizon]).unsqueeze(0).to(device)
 
-    target_z = model.encode_target(frame_tk)
-    real_z = model(frame_t, real_actions)
-    zero_z = model(frame_t, zero_actions)
-    shuffled_z = model(frame_t, shuffled_actions)
-    reversed_z = model(frame_t, reversed_actions)
+    target_z = encode_future_target(model, frame_tk)
+    if predictor_type == "causal_next":
+        real_z = predict_sequence_final(model, frame_seq, real_actions)
+        zero_z = predict_sequence_final(model, frame_seq, zero_actions)
+        shuffled_z = predict_sequence_final(model, frame_seq, shuffled_actions)
+        reversed_z = predict_sequence_final(model, frame_seq, reversed_actions)
+    elif predictor_type in {"decoder_next", "transition_encoder", "lewm"}:
+        real_z = predict_decoder_next(model, frame_seq, real_actions)
+        zero_z = predict_decoder_next(model, frame_seq, zero_actions)
+        shuffled_z = predict_decoder_next(model, frame_seq, shuffled_actions)
+        reversed_z = predict_decoder_next(model, frame_seq, reversed_actions)
+    else:
+        real_z = model(frame_t, real_actions)
+        zero_z = model(frame_t, zero_actions)
+        shuffled_z = model(frame_t, shuffled_actions)
+        reversed_z = model(frame_t, reversed_actions)
 
     candidates, _ = make_action_candidates(horizon, include_two_phase=False)
     repeated_pred = predict_candidates(model, frame_t, candidates.to(device))
@@ -168,8 +218,40 @@ def predict_candidates(
     actions: torch.Tensor,
 ) -> torch.Tensor:
     context_z = model.encode_context(frame_t).expand(actions.shape[0], -1)
-    action_z = model.action_encoder(actions)
-    return F.normalize(context_z + model.predictor(context_z, action_z), dim=1)
+    return model.predict_from_latents(context_z, actions)
+
+
+def predict_sequence_final(
+    model: ActionConditionedJEPA,
+    frame_seq: torch.Tensor,
+    actions: torch.Tensor,
+) -> torch.Tensor:
+    frame_seq = frame_seq.expand(actions.shape[0], -1, -1, -1, -1)
+    pred_z_seq, _, _ = model.forward_sequence(frame_seq, actions)
+    return pred_z_seq[:, -1]
+
+
+def predict_decoder_next(
+    model: ActionConditionedJEPA,
+    frame_seq: torch.Tensor,
+    actions: torch.Tensor,
+) -> torch.Tensor:
+    frame_seq = frame_seq.expand(actions.shape[0], -1, -1, -1, -1)
+    action_blocks = model.actions_to_blocks(actions)
+    batch = frame_seq.shape[0]
+    steps = frame_seq.shape[1]
+    channels = frame_seq.shape[2]
+    height = frame_seq.shape[3]
+    width = frame_seq.shape[4]
+    flat = frame_seq.reshape(batch * steps, channels, height, width)
+    context_z = model.encode_context(flat).reshape(batch, steps, model.latent_dim)
+    return model.prediction_norm(model.predictor(context_z, action_blocks))
+
+
+def encode_future_target(model: ActionConditionedJEPA, frame_tk: torch.Tensor) -> torch.Tensor:
+    if getattr(model, "target_encoder_mode", "ema") == "online":
+        return model.encode_context(frame_tk)
+    return model.encode_target(frame_tk)
 
 
 def resolve_episode_dir(args: argparse.Namespace) -> Path:
@@ -196,12 +278,13 @@ def read_steps(episode_dir: Path) -> list[dict[str, Any]]:
     return steps
 
 
-def load_frame(path: Path, image_size: int) -> torch.Tensor:
-    image = Image.open(path).convert("RGB")
+def load_frame(path: Path, image_size: int, grayscale: bool) -> torch.Tensor:
+    image = Image.open(path).convert("L" if grayscale else "RGB")
     if image_size:
         image = image.resize((image_size, image_size), Image.Resampling.BILINEAR)
     data = torch.frombuffer(bytearray(image.tobytes()), dtype=torch.uint8)
-    return data.view(image.height, image.width, 3).permute(2, 0, 1).float() / 255.0
+    channels = 1 if grayscale else 3
+    return data.view(image.height, image.width, channels).permute(2, 0, 1).float() / 255.0
 
 
 def load_frame_stack(
@@ -210,13 +293,52 @@ def load_frame_stack(
     end_idx: int,
     image_size: int,
     context_frames: int,
+    grayscale: bool,
 ) -> torch.Tensor:
     start_idx = max(0, end_idx - context_frames + 1)
     indices = list(range(start_idx, end_idx + 1))
     while len(indices) < context_frames:
         indices.insert(0, indices[0])
-    frames = [load_frame(episode_dir / steps[idx]["frame_path"], image_size) for idx in indices]
+    frames = [
+        load_frame(episode_dir / steps[idx]["frame_path"], image_size, grayscale)
+        for idx in indices
+    ]
     return torch.cat(frames, dim=0)
+
+
+def load_frame_sequence(
+    episode_dir: Path,
+    steps: list[dict[str, Any]],
+    start_idx: int,
+    end_idx: int,
+    image_size: int,
+    grayscale: bool,
+) -> torch.Tensor:
+    frames = [
+        load_frame(episode_dir / steps[idx]["frame_path"], image_size, grayscale)
+        for idx in range(start_idx, end_idx + 1)
+    ]
+    return torch.stack(frames, dim=0)
+
+
+def load_skipped_frame_sequence(
+    episode_dir: Path,
+    steps: list[dict[str, Any]],
+    start_idx: int,
+    frame_skip: int,
+    predict_frame_blocks: int,
+    image_size: int,
+    grayscale: bool,
+) -> torch.Tensor:
+    indices = [
+        start_idx + block_idx * frame_skip
+        for block_idx in range(predict_frame_blocks)
+    ]
+    frames = [
+        load_frame(episode_dir / steps[idx]["frame_path"], image_size, grayscale)
+        for idx in indices
+    ]
+    return torch.stack(frames, dim=0)
 
 
 def action_sequence(rows: list[dict[str, Any]]) -> torch.Tensor:
@@ -225,13 +347,12 @@ def action_sequence(rows: list[dict[str, Any]]) -> torch.Tensor:
 
 def action_vector(row: dict[str, Any]) -> list[float]:
     keys = row["keys"]
-    ax = float(keys["right"]) - float(keys["left"])
-    ay = float(keys["down"]) - float(keys["up"])
-    length = (ax * ax + ay * ay) ** 0.5
-    if length > 0.0:
-        ax /= length
-        ay /= length
-    return [ax, ay]
+    return [
+        float(keys["up"]),
+        float(keys["down"]),
+        float(keys["left"]),
+        float(keys["right"]),
+    ]
 
 
 def mse(pred: torch.Tensor, target: torch.Tensor) -> float:
